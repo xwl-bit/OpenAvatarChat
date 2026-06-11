@@ -10,7 +10,7 @@ Responsibilities:
 - Cancel the appropriate stream chains via StreamManager
 - Record interrupt events in session history
 """
-from typing import Optional, Dict, cast
+from typing import Optional, Dict
 
 from loguru import logger
 
@@ -76,9 +76,11 @@ class InterruptHandler(HandlerBase):
         pass
 
     def on_signal(self, context: HandlerContext, signal: ChatSignal):
-        """Handle INTERRUPT signals by cancelling the appropriate streams."""
+        """Handle INTERRUPT signals by stopping the active avatar reply chain."""
         if signal.type != ChatSignalType.INTERRUPT:
             return
+
+        signal_data = signal.signal_data or {}
 
         logger.info(
             f"InterruptHandler: Received INTERRUPT signal, "
@@ -86,44 +88,39 @@ class InterruptHandler(HandlerBase):
             f"related_stream={signal.related_stream}"
         )
 
-        target_stream = signal.related_stream
-
-        # If no related_stream specified, try to find active playback streams
-        if target_stream is None and context.stream_manager:
-            active_playback = [
-                s for s in context.stream_manager.get_active_streams()
-                if s.identity.data_type == ChatDataType.CLIENT_PLAYBACK
-            ]
-            if len(active_playback) == 1:
-                target_stream = active_playback[0].identity
-            elif len(active_playback) == 0:
-                logger.debug("InterruptHandler: No active playback streams to cancel")
-                return
-
-        # Cancel streams via StreamManager
         cancelled = []
-        if context.stream_manager:
-            if target_stream:
-                cancelled = context.stream_manager.cancel_stream_chain(target_stream)
-                logger.info(
-                    f"InterruptHandler: cancel_stream_chain({target_stream.stream_key_str}) "
-                    f"cancelled {len(cancelled)} streams"
-                )
-            else:
-                cancelled = context.stream_manager.cancel_streams_by_type(ChatDataType.CLIENT_PLAYBACK)
-                logger.info(
-                    f"InterruptHandler: cancel_streams_by_type cancelled {len(cancelled)} streams"
-                )
+        if signal_data.get("cancel_already_done"):
+            logger.info(
+                "InterruptHandler: stream cancellation was already completed by interrupt source, "
+                "skipping broad async cancel"
+            )
+        elif context.stream_manager:
+            cancelled_by_key = {}
+
+            def add_cancelled(stream_ids):
+                for stream_id in stream_ids:
+                    cancelled_by_key[stream_id.key] = stream_id
+
+            add_cancelled(context.stream_manager.cancel_avatar_reply_streams())
+            logger.info(
+                f"InterruptHandler: cancel_avatar_reply_streams() "
+                f"cancelled {len(cancelled_by_key)} streams"
+            )
+
+            cancelled = list(cancelled_by_key.values())
+
+        cancelled_count = int(signal_data.get("cancelled_count", len(cancelled)) or 0)
+        if not cancelled and cancelled_count <= 0:
+            logger.debug("InterruptHandler: No active avatar reply streams were cancelled")
 
         # Record interrupt event in history
         if context.session_history is not None:
-            signal_data = signal.signal_data or {}
             context.session_history.create_and_add_event(
                 signal_type=ChatSignalType.INTERRUPT,
                 data={
                     "reason": signal_data.get("reason", "interrupt"),
                     "trigger_text": signal_data.get("trigger_text", ""),
-                    "cancelled_count": len(cancelled),
+                    "cancelled_count": cancelled_count,
                     "source_type": signal.source_type.value if signal.source_type else None,
                     "source_name": signal.source_name,
                 },

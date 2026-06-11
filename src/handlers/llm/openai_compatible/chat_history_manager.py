@@ -34,7 +34,7 @@ class ChatHistory:
         history = self.message_history
         history.append(message)
         # thread safe
-        while len(history) >= self.max_history_length:
+        while len(history) > self.max_history_length:
             history.pop(0)
 
     def generate_next_messages(self, chat_text, images):

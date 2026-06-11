@@ -7,14 +7,14 @@ This handler extends the standard Silero VAD to support full-duplex mode:
 - Listens for SEMANTIC_WAIT signal to extend waiting time
 """
 
-from typing import cast, Dict
+from typing import cast, Dict, Optional
 
 from loguru import logger
 
 from chat_engine.common.handler_base import HandlerDataInfo, HandlerDetail
 from chat_engine.data_models.chat_data_type import ChatDataType
 from chat_engine.data_models.chat_signal import ChatSignal, SignalFilterRule
-from chat_engine.data_models.chat_signal_type import ChatSignalType
+from chat_engine.data_models.chat_signal_type import ChatSignalType, ChatSignalSourceType
 from chat_engine.contexts.handler_context import HandlerContext
 from chat_engine.contexts.session_context import SessionContext
 from chat_engine.data_models.chat_data.chat_data_model import ChatData
@@ -40,6 +40,37 @@ class DuplexVADContext(HumanAudioVADContext):
         # Avatar speaking state at stream start - recorded when entering START state
         # This state persists throughout the VAD cycle (START -> POST_END) and is cleared when POST_END ends
         self.avatar_was_speaking_at_stream_start: bool = False
+        # Audio-level barge-in fast path. This stops playback before the full
+        # VAD start delay elapses, while ASR still receives the complete utterance later.
+        self.prestart_barge_in_samples: int = 0
+        self.prestart_barge_in_strikes: int = 0
+        self.last_audio_barge_in_time: float = 0.0
+        self.audio_barge_in_triggered_for_cycle: bool = False
+        self.force_barge_in_speech_samples: int = 0
+        # Guard against a post-interrupt VAD stream getting stuck in START.
+        # Browser AEC / avatar leakage can keep Silero above threshold forever,
+        # so a barge-in utterance must have its own endpoint fallback.
+        self.barge_in_stream_started_at_sample: Optional[int] = None
+        self.barge_in_stream_low_energy_samples: int = 0
+        # SessionHistory only tracks CLIENT_PLAYBACK. In lightweight RTC mode
+        # there may be AVATAR_AUDIO without a CLIENT_PLAYBACK lifecycle stream,
+        # so keep a local playback/output state for reliable barge-in.
+        self.active_avatar_audio_stream_keys: set[str] = set()
+        self.active_client_playback_stream_keys: set[str] = set()
+        self.last_avatar_output_activity_at: float = 0.0
+        self.avatar_output_grace_seconds: float = 1.0
+
+    def reset_audio_barge_in(self):
+        self.prestart_barge_in_samples = 0
+        self.prestart_barge_in_strikes = 0
+
+    def clear_audio_barge_in_cycle(self):
+        self.prestart_barge_in_samples = 0
+        self.prestart_barge_in_strikes = 0
+        self.audio_barge_in_triggered_for_cycle = False
+        self.force_barge_in_speech_samples = 0
+        self.barge_in_stream_started_at_sample = None
+        self.barge_in_stream_low_energy_samples = 0
 
 
 class DuplexVADHandler(HandlerAudioVAD):
@@ -89,6 +120,108 @@ class DuplexVADHandler(HandlerAudioVAD):
             hop_length=256,
         )
 
+    def _is_avatar_speaking_now(self, context: DuplexVADContext) -> bool:
+        import time
+        now = time.monotonic()
+        if context.active_avatar_audio_stream_keys or context.active_client_playback_stream_keys:
+            return True
+        if (
+            context.last_avatar_output_activity_at > 0
+            and now - context.last_avatar_output_activity_at <= context.avatar_output_grace_seconds
+        ):
+            return True
+        return False
+
+    def _emit_audio_barge_in_signal(
+        self,
+        context: DuplexVADContext,
+        head_sample_id: int,
+        db: float,
+        speech_prob: float,
+        reason: str,
+    ) -> bool:
+        """Emit one interrupt signal for the current user speech cycle."""
+        import time
+
+        if context.audio_barge_in_triggered_for_cycle:
+            return False
+
+        now = time.monotonic()
+        if now - context.last_audio_barge_in_time < context.config.barge_in_cooldown_seconds:
+            return False
+
+        context.last_audio_barge_in_time = now
+        context.audio_barge_in_triggered_for_cycle = True
+        context.avatar_was_speaking_at_stream_start = True
+
+        interrupt_signal = ChatSignal(
+            type=ChatSignalType.INTERRUPT,
+            source_type=ChatSignalSourceType.HANDLER,
+            source_name=context.owner,
+            signal_data={
+                "reason": reason,
+                "trigger_text": f"[{reason}]",
+                "head_sample_id": head_sample_id,
+                "db": round(float(db), 2),
+                "speech_prob": round(float(speech_prob), 3),
+            },
+        )
+        context.emit_signal(interrupt_signal)
+        logger.info(
+            f"Duplex VAD: {reason} fired, "
+            f"db={db:.1f}, speech_prob={speech_prob:.3f}, head_sample_id={head_sample_id}"
+        )
+        return True
+
+    def _maybe_emit_audio_barge_in(
+        self,
+        context: DuplexVADContext,
+        speech_prob: float,
+        db: float,
+        head_sample_id: int,
+    ):
+        """Stop avatar playback before the full VAD start delay completes."""
+        import time
+
+        if context.audio_barge_in_triggered_for_cycle:
+            return
+
+        if context.speaking_status not in (SpeakingStatus.END, SpeakingStatus.PRE_START):
+            context.reset_audio_barge_in()
+            return
+
+        is_speech_like = (
+            speech_prob > context.config.speaking_threshold
+            and db >= context.config.barge_in_volume_threshold
+        )
+        if not is_speech_like:
+            context.prestart_barge_in_strikes = max(0, context.prestart_barge_in_strikes - 1)
+            if context.prestart_barge_in_strikes == 0:
+                context.prestart_barge_in_samples = 0
+            return
+
+        if not self._is_avatar_speaking_now(context):
+            return
+
+        context.prestart_barge_in_strikes += 1
+        context.prestart_barge_in_samples += context.clip_size
+        if context.prestart_barge_in_strikes < 2:
+            return
+        if context.prestart_barge_in_samples < context.config.barge_in_start_delay:
+            return
+
+        if self._emit_audio_barge_in_signal(
+            context,
+            head_sample_id,
+            db,
+            speech_prob,
+            "audio_barge_in_fast_path",
+        ):
+            logger.info(
+                "Duplex VAD: audio-level barge-in fast path confirmed "
+                f"after {context.prestart_barge_in_samples} samples"
+            )
+
     def get_handler_detail(self, session_context: SessionContext,
                            context: HandlerContext) -> HandlerDetail:
         definition = DataBundleDefinition()
@@ -105,7 +238,17 @@ class DuplexVADHandler(HandlerAudioVAD):
                 # Listen for SEMANTIC_WAIT signal to extend waiting time
                 SignalFilterRule(ChatSignalType.SEMANTIC_WAIT, None, None),
                 # Still listen for candidate STREAM_END for EOU collaboration
-                SignalFilterRule(ChatSignalType.STREAM_END, None, ChatDataType.HUMAN_DUPLEX_AUDIO)
+                SignalFilterRule(ChatSignalType.STREAM_END, None, ChatDataType.HUMAN_DUPLEX_AUDIO),
+                # Track avatar output locally. CLIENT_PLAYBACK can be absent in
+                # lightweight mode, while AVATAR_AUDIO may finish before the
+                # browser has drained its playback queue.
+                SignalFilterRule(ChatSignalType.STREAM_BEGIN, None, ChatDataType.AVATAR_AUDIO),
+                SignalFilterRule(ChatSignalType.STREAM_END, None, ChatDataType.AVATAR_AUDIO),
+                SignalFilterRule(ChatSignalType.STREAM_CANCEL, None, ChatDataType.AVATAR_AUDIO),
+                SignalFilterRule(ChatSignalType.STREAM_BEGIN, None, ChatDataType.CLIENT_PLAYBACK),
+                SignalFilterRule(ChatSignalType.STREAM_END, None, ChatDataType.CLIENT_PLAYBACK),
+                SignalFilterRule(ChatSignalType.STREAM_CANCEL, None, ChatDataType.CLIENT_PLAYBACK),
+                SignalFilterRule(ChatSignalType.INTERRUPT, None, None),
             ]
         )
 
@@ -162,12 +305,29 @@ class DuplexVADHandler(HandlerAudioVAD):
                 context.peak_volume = db
             head_sample_id = context.slice_context.get_last_slice_start_index()
             speech_prob = self._inference(context, clip)
+            if (
+                context.force_barge_in_speech_samples > 0
+                and context.speaking_status in (SpeakingStatus.END, SpeakingStatus.PRE_START, SpeakingStatus.START)
+                and db >= min(context.config.volume_threshold, context.config.barge_in_volume_threshold) - 10.0
+            ):
+                speech_prob = max(float(speech_prob), float(context.config.speaking_threshold) + 0.05)
+                context.force_barge_in_speech_samples = max(
+                    0,
+                    context.force_barge_in_speech_samples - context.clip_size,
+                )
+                logger.info(
+                    "Duplex VAD: forcing post-interrupt speech frame, "
+                    f"remaining={context.force_barge_in_speech_samples}, db={db:.1f}, "
+                    f"head_sample_id={head_sample_id}"
+                )
             if (context.speaking_status in (SpeakingStatus.END, SpeakingStatus.POST_END)
                 and db < context.config.volume_threshold):
                 speech_prob = 0.0
             
             if context.peak_volume > -100:
                 context.peak_volume -= 1.0
+
+            self._maybe_emit_audio_barge_in(context, speech_prob, db, head_sample_id)
             
             # Handle semantic wait extension
             if context.extend_wait_requested and context.speaking_status == SpeakingStatus.START:
@@ -195,20 +355,85 @@ class DuplexVADHandler(HandlerAudioVAD):
             # Check avatar speaking state when entering START state
             if human_speech_start:
                 # Check if avatar is speaking at the moment we enter START state
-                # Use current time since stream hasn't been created yet
-                import time
-                check_timestamp = time.monotonic()
-                if context.session_history:
-                    is_avatar_speaking = context.session_history.was_avatar_speaking_at(check_timestamp)
-                    context.avatar_was_speaking_at_stream_start = is_avatar_speaking
+                # Use the locally tracked output state first. SessionHistory can
+                # miss lightweight AVATAR_AUDIO-only playback.
+                if context.audio_barge_in_triggered_for_cycle:
+                    is_avatar_speaking = True
+                    context.avatar_was_speaking_at_stream_start = True
                     logger.info(
-                        f"Duplex VAD: Entering START state, avatar_was_speaking_at_stream_start={is_avatar_speaking} "
-                        f"(checked at timestamp {check_timestamp:.3f})"
+                        "Duplex VAD: Entering START state after audio-level barge-in, "
+                        "preserving avatar_was_speaking_at_stream_start=True"
                     )
                 else:
-                    # No session history available, default to False
-                    context.avatar_was_speaking_at_stream_start = False
-                    logger.warning("Duplex VAD: No session_history available, defaulting avatar_was_speaking_at_stream_start=False")
+                    is_avatar_speaking = self._is_avatar_speaking_now(context)
+                    context.avatar_was_speaking_at_stream_start = is_avatar_speaking
+                    if is_avatar_speaking:
+                        self._emit_audio_barge_in_signal(
+                            context,
+                            head_sample_id,
+                            db,
+                            speech_prob,
+                            "vad_speech_start_barge_in",
+                        )
+                    logger.info(
+                        f"Duplex VAD: Entering START state, avatar_was_speaking_at_stream_start={is_avatar_speaking} "
+                        f"(local_active_audio={len(context.active_avatar_audio_stream_keys)}, "
+                        f"local_active_playback={len(context.active_client_playback_stream_keys)})"
+                    )
+                if context.audio_barge_in_triggered_for_cycle:
+                    context.barge_in_stream_started_at_sample = timestamp_val
+                    context.barge_in_stream_low_energy_samples = 0
+
+            if (
+                context.audio_barge_in_triggered_for_cycle
+                and context.speaking_status == SpeakingStatus.START
+                and context.barge_in_stream_started_at_sample is not None
+                and not human_speech_end
+            ):
+                elapsed_samples = max(0, head_sample_id - context.barge_in_stream_started_at_sample)
+                if db < context.config.volume_threshold:
+                    context.barge_in_stream_low_energy_samples += context.clip_size
+                else:
+                    context.barge_in_stream_low_energy_samples = 0
+
+                force_by_duration = elapsed_samples >= context.config.barge_in_force_end_samples
+                force_by_energy = (
+                    elapsed_samples >= context.config.barge_in_min_energy_end_samples
+                    and context.barge_in_stream_low_energy_samples >= context.config.barge_in_energy_end_delay_samples
+                )
+
+                if force_by_duration or force_by_energy:
+                    context.speaking_status = SpeakingStatus.POST_END
+                    context.post_end_counter = 0
+                    context.post_end_speech_counter = 0
+                    context.last_stream_end_time = head_sample_id
+                    context.post_end_speech_audio.clear()
+                    audio_clip = np.concatenate(
+                        [clip, np.zeros(context.config.speech_padding, dtype=clip.dtype)],
+                        axis=0,
+                    )
+                    extra_args = {
+                        "human_speech_end": True,
+                        "post_padding": context.config.speech_padding,
+                        "silence_length_at_end": context.silence_length,
+                        "eou_confirmed": False,
+                        "entering_post_end": True,
+                        "forced_barge_in_end": True,
+                        "forced_barge_in_end_reason": "duration" if force_by_duration else "energy",
+                        "forced_barge_in_elapsed_samples": elapsed_samples,
+                        "audio_barge_in_fast_path": True,
+                        "avatar_was_speaking_at_stream_start": True,
+                        "head_sample_id": head_sample_id,
+                    }
+                    human_speech_end = True
+                    entering_post_end = True
+                    timestamp_val = head_sample_id
+                    logger.warning(
+                        "Duplex VAD: forced barge-in stream end, "
+                        f"reason={extra_args['forced_barge_in_end_reason']}, "
+                        f"elapsed={elapsed_samples}, low_energy={context.barge_in_stream_low_energy_samples}, "
+                        f"db={db:.1f}, speech_prob={speech_prob:.3f}, head_sample_id={head_sample_id}"
+                    )
             
             # Handle POST_END entry
             if entering_post_end:
@@ -227,6 +452,7 @@ class DuplexVADHandler(HandlerAudioVAD):
                 logger.info("Duplex VAD POST_END timeout, clearing buffers")
                 # Clear avatar speaking state - VAD cycle is completely ended
                 context.avatar_was_speaking_at_stream_start = False
+                context.clear_audio_barge_in_cycle()
                 logger.debug("Duplex VAD: Cleared avatar_was_speaking_at_stream_start state (POST_END timeout)")
             
             # In duplex mode, we don't disable VAD on speech end
@@ -240,6 +466,7 @@ class DuplexVADHandler(HandlerAudioVAD):
                 context.extended_wait_samples = 0
                 # Clear avatar speaking state - VAD cycle is completely ended
                 context.avatar_was_speaking_at_stream_start = False
+                context.clear_audio_barge_in_cycle()
                 logger.debug("Duplex VAD: Cleared avatar_was_speaking_at_stream_start state (back_to_end)")
             
             if audio_clip is not None:
@@ -280,11 +507,13 @@ class DuplexVADHandler(HandlerAudioVAD):
                     # Set inheritable metadata when entering START state (first data of stream)
                     if is_first_data_of_stream:
                         streamer.current_stream.update_inheritable_metadata({
-                            "avatar_was_speaking_at_stream_start": context.avatar_was_speaking_at_stream_start
+                            "avatar_was_speaking_at_stream_start": context.avatar_was_speaking_at_stream_start,
+                            "audio_barge_in_fast_path": context.audio_barge_in_triggered_for_cycle,
                         }, inherit=True)
                         logger.info(
                             f"Duplex VAD: Set inheritable metadata for stream {streamer.current_stream.identity}, "
-                            f"avatar_was_speaking_at_stream_start={context.avatar_was_speaking_at_stream_start}"
+                            f"avatar_was_speaking_at_stream_start={context.avatar_was_speaking_at_stream_start}, "
+                            f"audio_barge_in_fast_path={context.audio_barge_in_triggered_for_cycle}"
                         )
 
     def _handle_reconnection_duplex(self, context: DuplexVADContext, output_definition,
@@ -367,7 +596,62 @@ class DuplexVADHandler(HandlerAudioVAD):
     def on_signal(self, context: HandlerContext, signal: ChatSignal):
         """Handle signals - particularly SEMANTIC_WAIT for extended waiting"""
         context = cast(DuplexVADContext, context)
+
+        if signal.related_stream is not None and signal.related_stream.data_type in (
+            ChatDataType.AVATAR_AUDIO,
+            ChatDataType.CLIENT_PLAYBACK,
+        ):
+            import time
+
+            stream_key = signal.related_stream.stream_key_str or signal.related_stream.key
+            if signal.related_stream.data_type == ChatDataType.AVATAR_AUDIO:
+                active_set = context.active_avatar_audio_stream_keys
+                stream_label = "AVATAR_AUDIO"
+            else:
+                active_set = context.active_client_playback_stream_keys
+                stream_label = "CLIENT_PLAYBACK"
+
+            if signal.type == ChatSignalType.STREAM_BEGIN:
+                active_set.add(stream_key)
+                context.last_avatar_output_activity_at = time.monotonic()
+                logger.info(
+                    f"Duplex VAD: tracked {stream_label} begin, "
+                    f"active_audio={len(context.active_avatar_audio_stream_keys)}, "
+                    f"active_playback={len(context.active_client_playback_stream_keys)}"
+                )
+            elif signal.type in (ChatSignalType.STREAM_END, ChatSignalType.STREAM_CANCEL):
+                active_set.discard(stream_key)
+                context.last_avatar_output_activity_at = time.monotonic()
+                logger.info(
+                    f"Duplex VAD: tracked {stream_label} {signal.type.value}, "
+                    f"active_audio={len(context.active_avatar_audio_stream_keys)}, "
+                    f"active_playback={len(context.active_client_playback_stream_keys)}"
+                )
+            return
         
+        if signal.type == ChatSignalType.INTERRUPT:
+            signal_data = signal.signal_data or {}
+            reason = str(signal_data.get("reason", ""))
+            if reason in {
+                "rtc_mic_audio_barge_in",
+                "frontend_mic_barge_in",
+                "audio_barge_in",
+                "audio_barge_in_fast_path",
+                "vad_audio_barge_in",
+                "vad_speech_start_barge_in",
+            }:
+                context.audio_barge_in_triggered_for_cycle = True
+                context.avatar_was_speaking_at_stream_start = True
+                context.force_barge_in_speech_samples = max(
+                    context.force_barge_in_speech_samples,
+                    context.config.start_delay + context.config.buffer_look_back + 4096,
+                )
+                logger.info(
+                    "Duplex VAD: armed forced speech window after interrupt, "
+                    f"reason={reason}, samples={context.force_barge_in_speech_samples}"
+                )
+            return
+
         if signal.type == ChatSignalType.SEMANTIC_WAIT:
             # Request to extend waiting time (utterance not complete)
             context.extend_wait_requested = True

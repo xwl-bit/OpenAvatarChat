@@ -7,6 +7,7 @@ from typing import Optional, Dict, Any, List
 from pydantic import BaseModel, Field
 from enum import Enum
 from loguru import logger
+from chat_engine.data_models.session_info_data import ParticipantBasicInfoData
 
 
 # ============================================================================
@@ -80,6 +81,7 @@ class InitializeAvatarSessionPayload(BaseModel):
     """初始化会话载荷"""
     audio: AudioConfig
     subscriptions: Optional[List[str]] = Field(default=None, description="需要订阅的下行内容列表")
+    participant_basic_info: Optional[ParticipantBasicInfoData] = Field(default=None)
 
 
 class InitializeAvatarSession(BaseModel):
@@ -394,4 +396,3 @@ def serialize_message(message: BaseMessage) -> dict:
         JSON 字典
     """
     return message.model_dump(exclude_none=True)
-

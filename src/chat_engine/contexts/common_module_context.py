@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from chat_engine.core.signal_manager import SignalEmitter
     from chat_engine.core.stream_manager import ChatDataSubmitter, StreamManager
     from chat_engine.contexts.session_history import SessionHistory
+    from chat_engine.contexts.session_context import SharedStates
 
 
 class CommonModuleContext(object):
@@ -18,6 +19,7 @@ class CommonModuleContext(object):
         self.data_submitter: Optional["ChatDataSubmitter"] = None
         self.session_history: Optional["SessionHistory"] = None
         self.stream_manager: Optional["StreamManager"] = None
+        self.shared_states: Optional["SharedStates"] = None
 
     def submit_data(self, data: StreamableData, finish_stream: Optional[bool] = None):
         if self.data_submitter is None:

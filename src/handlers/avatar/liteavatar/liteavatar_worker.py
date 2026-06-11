@@ -35,6 +35,9 @@ class Tts2FaceConfigModel(HandlerBaseConfigModel, BaseModel):
     enable_fast_mode: bool = Field(default=False)
     use_gpu: bool = Field(default=True)
     stop_ack_timeout: float = Field(default=5.0)
+    audio_pool_size: int = Field(default=12)
+    video_pool_size: int = Field(default=18)
+    video_buffer_timeout: float = Field(default=0.15)
 
 
 class Tts2FaceEvent(Enum):
@@ -53,6 +56,8 @@ class Tts2FaceOutputHandler(AvatarOutputHandler):
         self.event_out_queue = event_out_queue
         self.shm_pool = shm_pool
         self._video_producer_counter = IntervalCounter("video_producer")
+        self.video_buffer_timeout = 0.15
+        self._dropped_video_frames = 0
 
     def on_start(self, init_option: AvatarInitOption):
         logger.info("on algo processor start")
@@ -95,7 +100,9 @@ class Tts2FaceOutputHandler(AvatarOutputHandler):
         
         try:
             # Acquire buffer from pool
-            buf_idx, shm_name, buf_size = self.shm_pool.acquire_video_buffer()
+            buf_idx, shm_name, buf_size = self.shm_pool.acquire_video_buffer(
+                timeout=self.video_buffer_timeout
+            )
             
             # Write to shared memory
             shm = shared_memory.SharedMemory(name=shm_name)
@@ -114,6 +121,13 @@ class Tts2FaceOutputHandler(AvatarOutputHandler):
             self.video_output_queue.put_nowait(packet)
             shm.close()  # Don't unlink, just close this process's reference
             
+        except TimeoutError:
+            self._dropped_video_frames += 1
+            if self._dropped_video_frames == 1 or self._dropped_video_frames % 30 == 0:
+                logger.warning(
+                    f"Dropped avatar video frame because shared memory buffers are full "
+                    f"(dropped={self._dropped_video_frames})"
+                )
         except Exception as e:
             logger.error(f"Error sending video via shared memory: {e}")
 
@@ -160,8 +174,9 @@ class LiteAvatarWorker:
         # Calculate maximum buffer sizes
         self.max_audio_size = 24000 * 2 * 1  # sample_rate * bytes_per_sample * max_seconds (1秒)
         self.max_video_size = 1920 * 1080 * 3  # max_width * max_height * channels
-        self.audio_pool_size = 10
-        self.video_pool_size = 10
+        self.audio_pool_size = max(4, int(getattr(config, "audio_pool_size", 12)))
+        self.video_pool_size = max(4, int(getattr(config, "video_pool_size", 18)))
+        self.video_buffer_timeout = max(0.01, float(getattr(config, "video_buffer_timeout", 0.15)))
         
         self._init_shared_memory_pool()
         self._start_avatar_process()
@@ -271,6 +286,7 @@ class LiteAvatarWorker:
                         event_out_queue=self.event_out_queue,
                         shm_pool=self.shm_pool,
                     )
+                    result_hanler.video_buffer_timeout = getattr(self, "video_buffer_timeout", 0.15)
                     self.processor.register_output_handler(result_hanler)
                     self.processor.start()
                     self.audio_input_thread = threading.Thread(target=self._audio_input_loop)

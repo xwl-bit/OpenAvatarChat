@@ -305,6 +305,7 @@ class ChatSession:
         handler_context.session_history = self.session_context.session_history
         # Inject stream_manager so handlers can query stream graph and create lifecycle streams
         handler_context.stream_manager = self.stream_manager
+        handler_context.shared_states = self.session_context.shared_states
 
         for output_type, output_data_info in handler_env.output_info.items():
             streamer = self.stream_manager.create_streamer(

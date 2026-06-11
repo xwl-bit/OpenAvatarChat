@@ -31,6 +31,8 @@ class HandlerTts2FaceContext(HandlerContext):
         self.event_out_thread: threading.Thread = None
 
         self._current_tts_stream_key: str = None
+        self._current_tts_stream_started_at: float = 0.0
+        self._last_interrupt_at: float = 0.0
         self._playback_streamer = None
 
         self.loop_running = True
@@ -153,6 +155,7 @@ class HandlerTts2FaceContext(HandlerContext):
                         streamer.finish_current()
                         logger.info(f"LiteAvatar: CLIENT_PLAYBACK stream closed for stream_key={self._current_tts_stream_key}")
                     self._current_tts_stream_key = None
+                    self._current_tts_stream_started_at = 0.0
             except Exception:
                 continue
         logger.info("event out loop exit")
@@ -163,6 +166,7 @@ class HandlerTts2FaceContext(HandlerContext):
         # CLIENT_PLAYBACK stream 由引擎的 forward_cancel_signal 级联自动取消，
         # 此处只需清理追踪状态（防止 _event_out_loop 后续重复 finish）
         self._current_tts_stream_key = None
+        self._current_tts_stream_started_at = 0.0
         # 清空音频和视频输出队列
         while not self.lite_avatar_worker.audio_out_queue.empty():
             try:

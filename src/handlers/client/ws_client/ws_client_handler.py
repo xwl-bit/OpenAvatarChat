@@ -18,6 +18,7 @@ from chat_engine.data_models.chat_data.chat_data_model import ChatData
 from chat_engine.data_models.chat_data_type import ChatDataType
 from chat_engine.data_models.chat_stream_config import ChatStreamConfig
 from chat_engine.data_models.chat_engine_config_data import HandlerBaseConfigModel, ChatEngineConfigModel
+from chat_engine.data_models.session_info_data import ParticipantBasicInfoData
 from chat_engine.data_models.chat_signal import ChatSignal
 from chat_engine.data_models.chat_signal_type import ChatSignalType
 from chat_engine.data_models.engine_channel_type import EngineChannelType
@@ -33,6 +34,7 @@ class WsClientConfigModel(HandlerBaseConfigModel, BaseModel):
     """WebSocket Client 配置"""
     connection_ttl: int = Field(default=900, description="最长连接时间(秒)")
     heartbeat_timeout: int = Field(default=30, description="心跳超时时间(秒)")
+    participant_basic_info: ParticipantBasicInfoData = Field(default_factory=ParticipantBasicInfoData)
 
 # ============================================================================
 # Handler Context
@@ -197,12 +199,13 @@ class WsClientHandler(ClientHandlerBase):
         base_config: Dict[str, Any] = {
             "chat_mode": "ws",
             "ws_session_route": "/ws/session",
+            "participant_basic_info": self.handler_config.participant_basic_info.model_dump(exclude_none=True),
             "track_constraints": {
                 "audio": {
                     "sampleRate": 16000,
                     "channelCount": 1,
-                    "autoGainControl": False,
-                    "noiseSuppression": False,
+                    "autoGainControl": True,
+                    "noiseSuppression": True,
                     "echoCancellation": True,
                 }
             }
@@ -218,6 +221,7 @@ class WsClientHandler(ClientHandlerBase):
         """创建 Handler Context"""
         if not isinstance(handler_config, WsClientConfigModel):
             handler_config = WsClientConfigModel()
+        session_context.set_participant_basic_info(handler_config.participant_basic_info)
         
         context = WsClientContext(session_context.session_info.session_id)
         context.config = handler_config

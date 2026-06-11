@@ -106,12 +106,27 @@ class Tts2faceCpuAdapter(BaseAlgoAdapter):
         avatar_dir = self.get_avatar_dir()
         avatar_zip_path = os.path.join(avatar_dir, avatar_name)
         if not os.path.exists(avatar_zip_path):
-            cmd = [
-                "modelscope", "download", "--model", "HumanAIGC-Engineering/LiteAvatarGallery", avatar_name,
-                "--local_dir", avatar_dir
+            modelscope_cmd = shutil.which("modelscope")
+            if modelscope_cmd is None:
+                script_dir = os.path.dirname(sys.executable)
+                candidate = os.path.join(script_dir, "modelscope.exe" if os.name == "nt" else "modelscope")
+                if os.path.exists(candidate):
+                    modelscope_cmd = candidate
+            if modelscope_cmd is None:
+                modelscope_cmd = sys.executable
+                cmd = [
+                    modelscope_cmd, "-m", "modelscope.cli.cli", "download", "--model",
+                    "HumanAIGC-Engineering/LiteAvatarGallery", avatar_name,
+                    "--local_dir", avatar_dir
                 ]
+            else:
+                cmd = [
+                    modelscope_cmd, "download", "--model", "HumanAIGC-Engineering/LiteAvatarGallery", avatar_name,
+                    "--local_dir", avatar_dir
+                ]
+            os.makedirs(avatar_dir, exist_ok=True)
             logger.info("download avatar data from modelscope, cmd: {}", " ".join(cmd))
-            sp.run(cmd)
+            sp.run(cmd, check=True)
         return avatar_zip_path
 
     @staticmethod

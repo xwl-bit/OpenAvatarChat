@@ -504,6 +504,9 @@ class WsInputSessionDelegate(ClientSessionDelegate):
                                          connection_info: ConnectionInfo):
         """处理会话初始化"""
         logger.info(f"Initialize session: session_id={self.session_id}")
+        if msg.payload.participant_basic_info is not None and self.shared_states is not None:
+            self.shared_states.participant_basic_info = msg.payload.participant_basic_info
+            logger.info(f"Updated participant basic info from WS init for session {self.session_id}")
 
         if connection_info.role != "primary":
             if not self.initialized:

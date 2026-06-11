@@ -288,7 +288,11 @@ class ChatStream:
         for ancestor_id in reversed(self.cancelable_ancestors):
             ancestor_stream = storage.find_stream(ancestor_id)
             if ancestor_stream is not None:
-                if ancestor_stream.status in (ChatStreamStatus.NOT_STARTED, ChatStreamStatus.STARTED):
+                # Cancel ENDED-but-retained ancestors too. Downstream handlers may
+                # still be processing queued chunks from an ended upstream stream,
+                # especially streaming LLM text feeding TTS. Emitting STREAM_CANCEL
+                # lets those handlers drop stale work immediately.
+                if ancestor_stream.status != ChatStreamStatus.CANCELLED:
                     if ancestor_stream.cancel(storage):
                         cancelled.append(ancestor_id)
         # Cancel self if cancelable
@@ -626,9 +630,11 @@ class ChatStreamer:
                 and now - stats.end_mark >= self._ended_input_retention):
                 to_remove.append(key)
                 continue
-            # Remove cancelled streams
+            # Remove cancelled or already recycled streams. Keeping a recycled
+            # input stream makes downstream output streams reference a missing
+            # parent, which can auto-cancel the new stream and break later turns.
             stream = self._storage.find_stream(stats.stream_id)
-            if stream is not None and stream.status == ChatStreamStatus.CANCELLED:
+            if stream is None or stream.status == ChatStreamStatus.CANCELLED:
                 to_remove.append(key)
         for key in to_remove:
             self._input_stream_ids.pop(key, None)
@@ -975,6 +981,46 @@ class StreamManager:
                 cancelled.append(stream_id)
         return cancelled
 
+    def cancel_stream_chain_filtered(
+        self,
+        stream_id: ChatStreamIdentity,
+        allowed_data_types: Optional[set] = None,
+        excluded_data_types: Optional[set] = None,
+    ) -> List[ChatStreamIdentity]:
+        """
+        Cancel a stream and selected ancestors without walking into user input.
+
+        Barge-in must stop the avatar side of the pipeline, but it must not cancel
+        HUMAN_TEXT / HUMAN_DUPLEX_* ancestors. Cancelling those parent streams makes
+        the new user question disappear right after the user starts interrupting.
+        """
+        stream = self._stream_storage.find_stream(stream_id)
+        if stream is None:
+            logger.warning(f"Cannot cancel filtered stream chain {stream_id}: not found")
+            return []
+
+        allowed_data_types = set(allowed_data_types or [])
+        excluded_data_types = set(excluded_data_types or [])
+        cancelled: List[ChatStreamIdentity] = []
+        targets = list(reversed(stream.cancelable_ancestors)) + [stream.identity]
+        for target_id in targets:
+            if target_id.data_type in excluded_data_types:
+                continue
+            if allowed_data_types and target_id.data_type not in allowed_data_types:
+                continue
+            target_stream = self._stream_storage.find_stream(target_id)
+            if target_stream is None:
+                continue
+            if target_stream.cancel(self._stream_storage):
+                cancelled.append(target_id)
+
+        if cancelled:
+            logger.info(
+                "Filtered cancel chain complete: cancelled "
+                f"{len(cancelled)} streams [{', '.join(str(s) for s in cancelled)}]"
+            )
+        return cancelled
+
     def get_stream_ancestry(self, stream_id: ChatStreamIdentity) -> Dict[str, List[ChatStreamIdentity]]:
         """
         Get the complete ancestry information of a stream.
@@ -1019,6 +1065,40 @@ class StreamManager:
                     cancelled_set.add(sid.key)
                     cancelled_list.append(sid)
         return cancelled_list
+
+    def cancel_avatar_reply_streams(self) -> List[ChatStreamIdentity]:
+        """
+        Cancel active avatar output while preserving the current human input turn.
+
+        This is the safe barge-in API. It cancels CLIENT_PLAYBACK, AVATAR_AUDIO and
+        AVATAR_TEXT, including retained avatar-text ancestors that may already be
+        ended while TTS is still synthesizing. It intentionally excludes HUMAN_*.
+        """
+        output_types = {
+            ChatDataType.CLIENT_PLAYBACK,
+            ChatDataType.AVATAR_AUDIO,
+            ChatDataType.AVATAR_TEXT,
+        }
+        human_input_types = {
+            ChatDataType.HUMAN_TEXT,
+            ChatDataType.HUMAN_DUPLEX_TEXT,
+            ChatDataType.HUMAN_DUPLEX_AUDIO,
+            ChatDataType.HUMAN_DUPLEX_TEXT_PARTIAL,
+            ChatDataType.HUMAN_DUPLEX_AUDIO_PARTIAL,
+            ChatDataType.HUMAN_AUDIO,
+            ChatDataType.MIC_AUDIO,
+        }
+        active = self.get_active_streams()
+        targets = [s for s in active if s.identity.data_type in output_types]
+        cancelled_by_key = {}
+        for stream in targets:
+            for stream_id in self.cancel_stream_chain_filtered(
+                stream.identity,
+                allowed_data_types=output_types,
+                excluded_data_types=human_input_types,
+            ):
+                cancelled_by_key[stream_id.key] = stream_id
+        return list(cancelled_by_key.values())
 
     @staticmethod
     def enable_debug_logging(enabled: bool = True):

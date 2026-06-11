@@ -33,6 +33,12 @@ class SileroVADConfigModel(HandlerBaseConfigModel, BaseModel):
     prestart_fallback_threshold: int = Field(default=512)
     speech_padding: int = Field(default=512)
     volume_threshold: float = Field(default=-40)
+    barge_in_start_delay: int = Field(default=1024, description="Full-duplex barge-in fast path speech samples before interrupt")
+    barge_in_volume_threshold: float = Field(default=-26.0, description="Minimum dB for audio-level barge-in while avatar is speaking")
+    barge_in_cooldown_seconds: float = Field(default=0.8, description="Cooldown between audio-level barge-in interrupts")
+    barge_in_force_end_samples: int = Field(default=80000, description="Force-end stuck post-interrupt speech after this many samples")
+    barge_in_min_energy_end_samples: int = Field(default=16000, description="Minimum post-interrupt samples before low-energy force-end")
+    barge_in_energy_end_delay_samples: int = Field(default=11264, description="Low-energy samples needed to force-end post-interrupt speech")
     # 重连机制配置
     post_end_monitor_samples: int = Field(default=16000, description="判停后监控期长度（样本数），16000 = 1秒")
     reconnect_threshold_samples: int = Field(default=8000, description="重连阈值（样本数），小于此值认为是误判")

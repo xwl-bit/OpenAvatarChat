@@ -1,4 +1,5 @@
 from abc import ABC
+import time
 from typing import cast, Optional, Dict
 
 import numpy as np
@@ -107,6 +108,7 @@ class HandlerTts2Face(HandlerBase, ABC):
             inputs=inputs, outputs=outputs,
             signal_filters=[
                 # 监听 CLIENT_PLAYBACK 的 STREAM_CANCEL 信号（用于打断）
+                SignalFilterRule(ChatSignalType.INTERRUPT, None, None),
                 SignalFilterRule(ChatSignalType.STREAM_CANCEL, None, ChatDataType.CLIENT_PLAYBACK),
             ]
         )
@@ -128,6 +130,7 @@ class HandlerTts2Face(HandlerBase, ABC):
                     f"LiteAvatar: CLIENT_PLAYBACK stream closed (implicit) for previous stream_key={context._current_tts_stream_key}")
 
             context._current_tts_stream_key = stream_key_str
+            context._current_tts_stream_started_at = time.monotonic()
 
             # Open a new CLIENT_PLAYBACK lifecycle stream derived from AVATAR_AUDIO
             if streamer is not None:
@@ -163,8 +166,38 @@ class HandlerTts2Face(HandlerBase, ABC):
         """处理打断信号"""
         if not isinstance(context, HandlerTts2FaceContext):
             return
-        if signal.type == ChatSignalType.STREAM_CANCEL and signal.related_stream.data_type == ChatDataType.CLIENT_PLAYBACK:
+        if signal.type == ChatSignalType.INTERRUPT:
+            signal_data = signal.signal_data or {}
+            emitted_at = float(signal_data.get("emitted_at") or 0.0)
+            if (
+                signal_data.get("cancel_already_done")
+                and context._current_tts_stream_key is not None
+                and context._current_tts_stream_started_at > emitted_at
+            ):
+                logger.info("LiteAvatar: Ignoring stale/already-handled INTERRUPT for current stream")
+                return
+            logger.info("LiteAvatar: Received INTERRUPT signal, interrupting avatar immediately")
+            context.interrupt()
+            return
+        if (
+            signal.type == ChatSignalType.STREAM_CANCEL
+            and signal.related_stream is not None
+            and signal.related_stream.data_type == ChatDataType.CLIENT_PLAYBACK
+        ):
             # CLIENT_PLAYBACK 流被取消（上游 TTS/LLM 被打断）
+            stream_key = signal.related_stream.name
+            if stream_key and stream_key.startswith("playback:"):
+                stream_key = stream_key[len("playback:"):]
+            if (
+                context._current_tts_stream_key is not None
+                and stream_key
+                and stream_key != context._current_tts_stream_key
+            ):
+                logger.info(
+                    f"LiteAvatar: Ignoring STREAM_CANCEL for stale playback stream={stream_key}, "
+                    f"current={context._current_tts_stream_key}"
+                )
+                return
             logger.info(f"LiteAvatar: Received STREAM_CANCEL signal, interrupting avatar")
             context.interrupt()
 

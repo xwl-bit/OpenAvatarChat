@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from typing import Dict, Optional, cast, Union, Tuple
 from uuid import uuid4
 
@@ -18,10 +19,68 @@ from aiortc import codecs as aiortc_codecs
 import av
 import fractions
 
-_selected_h264_encoder = 'libx264'
+_selected_h264_encoder = 'aiortc-default'
 _actual_h264_encoder = None
 _AVError = getattr(av, "AVError", av.error.FFmpegError)
 _AVCodecError = getattr(av.error, "FFmpegError", Exception)
+
+
+def _patch_aiortc_sender_drop_invalid_frames():
+    """Drop empty/invalid outgoing media frames instead of tearing down RTC."""
+    try:
+        from av import AudioFrame
+        from av.frame import Frame
+        from aiortc import rtp
+        from aiortc.codecs import get_encoder
+        from aiortc.rtcrtpsender import RTCRtpSender, RTCEncodedFrame
+    except Exception as e:
+        logger.warning(f"Failed to install safe aiortc RTP sender patch: {e}")
+        return
+
+    if getattr(RTCRtpSender, "_openavatar_safe_next_encoded_frame", False):
+        return
+
+    async def safe_next_encoded_frame(self, codec):
+        data = await self._RTCRtpSender__track.recv()
+
+        if data is None:
+            logger.debug("RTCRtpSender dropped empty outgoing media frame")
+            return None
+
+        if not self._enabled:
+            return None
+
+        audio_level = None
+
+        if self._RTCRtpSender__encoder is None:
+            self._RTCRtpSender__encoder = get_encoder(codec)
+
+        encoder = self._RTCRtpSender__encoder
+        if isinstance(data, Frame):
+            if isinstance(data, AudioFrame):
+                audio_level = rtp.compute_audio_level_dbov(data)
+
+            force_keyframe = self._RTCRtpSender__force_keyframe
+            self._RTCRtpSender__force_keyframe = False
+            payloads, timestamp = await self._RTCRtpSender__loop.run_in_executor(
+                None, encoder.encode, data, force_keyframe
+            )
+        elif isinstance(data, av.Packet):
+            payloads, timestamp = encoder.pack(data)
+        else:
+            logger.warning(
+                f"RTCRtpSender dropped unsupported outgoing media payload: {type(data).__name__}"
+            )
+            return None
+
+        if not payloads:
+            return None
+
+        return RTCEncodedFrame(payloads, timestamp, audio_level)
+
+    RTCRtpSender._next_encoded_frame = safe_next_encoded_frame
+    RTCRtpSender._openavatar_safe_next_encoded_frame = True
+    logger.info("Installed safe aiortc RTP sender patch for empty media frames")
 
 
 def _prioritize_h264():
@@ -36,6 +95,8 @@ def _prioritize_h264():
 def _configure_h264_hardware_encoding():
     """Configure H.264 to use hardware encoder (must execute before importing fastrtc)"""
     global _selected_h264_encoder, _actual_h264_encoder
+
+    _selected_h264_encoder = 'libx264'
 
     h264.DEFAULT_BITRATE = 1500000  # 1.5 Mbps default
     h264.MIN_BITRATE = 500000       # 0.5 Mbps minimum
@@ -212,12 +273,17 @@ def _configure_h264_hardware_encoding():
     logger.info("H.264 encoder configuration completed")
 
 
-_prioritize_h264()
-_configure_h264_hardware_encoding()
+_patch_aiortc_sender_drop_invalid_frames()
+if os.getenv("OPENAVATAR_FORCE_H264", "").lower() in ("1", "true", "yes", "on"):
+    _prioritize_h264()
+    _configure_h264_hardware_encoding()
+else:
+    logger.info("Using aiortc default video codec negotiation; set OPENAVATAR_FORCE_H264=1 to force H.264")
 
 # Import fastrtc after H.264 configuration
 # noinspection PyPackageRequirements
 from fastrtc import Stream  # noqa: E402
+from fastrtc.webrtc_connection_mixin import WebRTCConnectionMixin  # noqa: E402
 
 from pydantic import BaseModel, Field  # noqa: E402
 
@@ -230,6 +296,7 @@ from chat_engine.data_models.chat_data.chat_data_model import ChatData
 from chat_engine.data_models.chat_data_type import ChatDataType
 from chat_engine.data_models.chat_stream_config import ChatStreamConfig
 from chat_engine.data_models.chat_engine_config_data import HandlerBaseConfigModel, ChatEngineConfigModel
+from chat_engine.data_models.session_info_data import ParticipantBasicInfoData
 from chat_engine.data_models.chat_signal import ChatSignal
 from chat_engine.data_models.runtime_data.data_bundle import DataBundleDefinition, DataBundleEntry, VariableSize, \
     DataBundle
@@ -249,17 +316,140 @@ from service.rtc_service.rtc_stream import RtcStream
 from chat_engine.data_models.chat_signal_type import ChatSignalType
 
 
+def _patch_fastrtc_replace_stale_offer_connections():
+    """Let a new WebRTC offer replace stale local peer connections.
+
+    fastrtc enforces concurrency by counting live PeerConnection objects. If
+    the browser refreshes or retries while the old PC has not reached "closed",
+    a single-user local demo can get stuck at concurrency_limit_reached. We keep
+    LiteAvatar single-session, but free the stale slot before fastrtc checks it.
+    """
+    if getattr(WebRTCConnectionMixin, "_openavatar_replace_stale_offers", False):
+        return
+
+    original_handle_offer = WebRTCConnectionMixin.handle_offer
+
+    def known_webrtc_ids(stream) -> set:
+        ids = set()
+        for attr in (
+            "pcs",
+            "connections",
+            "handlers",
+            "data_channels",
+            "additional_outputs",
+            "connection_timeouts",
+        ):
+            state = getattr(stream, attr, None)
+            if state is not None:
+                ids.update(list(state.keys()))
+        return ids
+
+    async def cleanup_webrtc_ids(stream, ids, new_webrtc_id: str, reason: str):
+        for existing_id in list(dict.fromkeys(ids)):
+            pc = getattr(stream, "pcs", {}).get(existing_id)
+            logger.warning(
+                f"fastrtc: cleaning WebRTC connection {existing_id} "
+                f"before offer {new_webrtc_id}, reason={reason}"
+            )
+            try:
+                if pc is not None and getattr(pc, "connectionState", None) != "closed":
+                    await pc.close()
+            except Exception as e:
+                logger.debug(f"fastrtc: failed closing PC {existing_id}: {e}")
+            try:
+                connections = stream.clean_up(existing_id)
+                for conn in connections:
+                    try:
+                        conn.stop()
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.debug(f"fastrtc: failed cleaning state for {existing_id}: {e}")
+
+    def response_error(response) -> Optional[str]:
+        try:
+            body = getattr(response, "body", None)
+            if body is None:
+                return None
+            if isinstance(body, bytes):
+                body = body.decode("utf-8", errors="ignore")
+            payload = json.loads(body)
+            return payload.get("meta", {}).get("error")
+        except Exception:
+            return None
+
+    async def patched_handle_offer(self, body, set_outputs):
+        is_offer = body.get("type") == "offer"
+        webrtc_id = body.get("webrtc_id")
+        try:
+            if is_offer and webrtc_id:
+                limit = getattr(self, "concurrency_limit", None)
+                state_ids = known_webrtc_ids(self)
+                stale_ids = []
+                if webrtc_id in state_ids:
+                    stale_ids.append(webrtc_id)
+                if limit is not None and int(limit) > 0:
+                    active_ids = {
+                        existing_id
+                        for existing_id in state_ids
+                        if existing_id != webrtc_id
+                    }
+                    if len(active_ids) >= int(limit):
+                        stale_ids.extend(active_ids)
+                if stale_ids:
+                    await cleanup_webrtc_ids(
+                        self,
+                        stale_ids,
+                        webrtc_id,
+                        "new_offer_replace_stale",
+                    )
+        except Exception as e:
+            logger.warning(f"fastrtc stale-connection cleanup skipped: {e}")
+
+        response = await original_handle_offer(self, body, set_outputs)
+        error = response_error(response)
+        if is_offer and webrtc_id and error in {
+            "connection_already_exists",
+            "concurrency_limit_reached",
+        }:
+            logger.warning(
+                f"fastrtc: offer {webrtc_id} failed with {error}; "
+                "cleaning stale state and retrying once"
+            )
+            try:
+                await cleanup_webrtc_ids(
+                    self,
+                    known_webrtc_ids(self),
+                    webrtc_id,
+                    f"retry_after_{error}",
+                )
+                response = await original_handle_offer(self, body, set_outputs)
+            except Exception as e:
+                logger.warning(f"fastrtc retry after stale cleanup failed: {e}")
+
+        return response
+
+    WebRTCConnectionMixin.handle_offer = patched_handle_offer
+    WebRTCConnectionMixin._openavatar_replace_stale_offers = True
+    logger.info("Installed fastrtc stale WebRTC offer replacement patch")
+
+
+_patch_fastrtc_replace_stale_offer_connections()
+
+
 class RtcClientSessionDelegate(ClientSessionDelegate):
     def __init__(self):
         self.clock: Optional[SessionClock] = None
         self.data_submitter = None
         self.signal_emitter = None
         self.shared_states = None
+        self.stream_manager = None
         self.output_queues = {
             EngineChannelType.AUDIO: asyncio.Queue(),
             EngineChannelType.VIDEO: asyncio.Queue(),
             EngineChannelType.TEXT: asyncio.Queue(),
         }
+        self.media_clear_generation = 0
         self.input_data_definitions: Dict[EngineChannelType, DataBundleDefinition] = {}
         self.modality_mapping = {
             EngineChannelType.AUDIO: ChatDataType.MIC_AUDIO,
@@ -325,12 +515,40 @@ class RtcClientSessionDelegate(ClientSessionDelegate):
             while not data_queue.empty():
                 data_queue.get_nowait()
 
+    def clear_output_media(self):
+        self.media_clear_generation += 1
+        for modality in (EngineChannelType.AUDIO, EngineChannelType.VIDEO):
+            data_queue = self.output_queues.get(modality)
+            if data_queue is None:
+                continue
+            cleared = 0
+            while not data_queue.empty():
+                data_queue.get_nowait()
+                cleared += 1
+            if cleared:
+                logger.info(f"RtcClientSessionDelegate: cleared {cleared} queued {modality.value} frames")
+        logger.info(
+            f"RtcClientSessionDelegate: media clear generation={self.media_clear_generation}"
+        )
+
 
 class ClientRtcConfigModel(HandlerBaseConfigModel, BaseModel):
     connection_ttl: int = Field(default=900)
     turn_config: Optional[Dict] = Field(default=None)
+    participant_basic_info: ParticipantBasicInfoData = Field(default_factory=ParticipantBasicInfoData)
     output_video_fps: int = Field(
         default=30, description="Output video frame rate for RTC stream. Must match the avatar handler's fps (e.g. 20 for MuseTalk, 30 for LiteAvatar) to ensure correct lip-sync PTS.")
+    enable_rtc_stats: bool = Field(default=True, description="Enable browser-side WebRTC stats diagnostics.")
+    rtc_stats_interval_seconds: float = Field(default=5.0, description="Interval for browser-side RTC stats logging.")
+    opus_fec: bool = Field(default=True, description="Enable Opus in-band FEC in the SDP offer when available.")
+    opus_dtx: bool = Field(default=True, description="Enable Opus DTX to reduce noise/background bandwidth during silence.")
+    opus_maxaveragebitrate: int = Field(default=24000, description="Target Opus max average bitrate for uplink audio.")
+    opus_ptime: int = Field(default=20, description="Preferred Opus packet time in milliseconds.")
+    mic_auto_gain: bool = Field(default=True, description="Boost quiet browser microphone PCM before VAD.")
+    mic_gain_target_rms: float = Field(default=1800.0, description="Target RMS for quiet microphone auto gain.")
+    mic_gain_max: float = Field(default=48.0, description="Maximum quiet microphone auto gain multiplier.")
+    mic_noise_gate_rms: float = Field(default=6.0, description="Do not boost audio below this raw RMS.")
+    mic_noise_gate_peak: float = Field(default=18.0, description="Do not boost audio below this raw peak.")
 
 
 class ClientRtcContext(HandlerContext):
@@ -365,6 +583,11 @@ class ClientHandlerRtc(ClientHandlerBase):
             output_frame_size=480,
             fps=output_video_fps,
             stream_start_delay=0.5,
+            mic_auto_gain=self.handler_config.mic_auto_gain,
+            mic_gain_target_rms=self.handler_config.mic_gain_target_rms,
+            mic_gain_max=self.handler_config.mic_gain_max,
+            mic_noise_gate_rms=self.handler_config.mic_noise_gate_rms,
+            mic_noise_gate_peak=self.handler_config.mic_noise_gate_peak,
         )
         self.rtc_streamer_factory.client_handler_delegate = self.handler_delegate
 
@@ -417,14 +640,24 @@ class ClientHandlerRtc(ClientHandlerBase):
         def init_config_provider():
             return {
                 "avatar_config": avatar_config,
+                "participant_basic_info": self.handler_config.participant_basic_info.model_dump(exclude_none=True),
                 "rtc_configuration": turn_entity.rtc_configuration if turn_entity is not None else None,
+                "rtc_audio_options": {
+                    "enable_rtc_stats": self.handler_config.enable_rtc_stats,
+                    "rtc_stats_interval_seconds": self.handler_config.rtc_stats_interval_seconds,
+                    "opus_fec": self.handler_config.opus_fec,
+                    "opus_dtx": self.handler_config.opus_dtx,
+                    "opus_maxaveragebitrate": self.handler_config.opus_maxaveragebitrate,
+                    "opus_ptime": self.handler_config.opus_ptime,
+                },
                 "track_constraints": {
                     "audio": {
                         "sampleRate": 16000,
                         "channelCount": 1,
-                        "autoGainControl": False,
-                        "noiseSuppression": False,
+                        "autoGainControl": True,
+                        "noiseSuppression": True,
                         "echoCancellation": True,
+                        "latency": {"ideal": 0.02},
                     }
                 }
             }
@@ -444,6 +677,7 @@ class ClientHandlerRtc(ClientHandlerBase):
                        handler_config: Optional[HandlerBaseConfigModel] = None) -> HandlerContext:
         if not isinstance(handler_config, ClientRtcConfigModel):
             handler_config = ClientRtcConfigModel()
+        session_context.set_participant_basic_info(handler_config.participant_basic_info)
         context = ClientRtcContext(session_context.session_info.session_id)
         context.config = handler_config
         return context
@@ -461,6 +695,7 @@ class ClientHandlerRtc(ClientHandlerBase):
         session_delegate.signal_emitter = handler_context.signal_emitter
         session_delegate.input_data_definitions = self.output_bundle_definitions
         session_delegate.shared_states = session_context.shared_states
+        session_delegate.stream_manager = handler_context.stream_manager
 
         handler_context.client_session_delegate = session_delegate
 
@@ -580,7 +815,27 @@ class ClientHandlerRtc(ClientHandlerBase):
         context = cast(ClientRtcContext, context)
         logger.info(
             f"Received signal: {signal.type} for stream: {signal.related_stream.data_type if signal.related_stream else None}")
-        if signal.related_stream is not None and signal.related_stream.data_type == ChatDataType.CLIENT_PLAYBACK:
+
+        if signal.type == ChatSignalType.INTERRUPT and context.client_session_delegate is not None:
+            context.client_session_delegate.clear_output_media()
+
+        if (signal.type == ChatSignalType.STREAM_CANCEL
+                and signal.related_stream is not None
+                and signal.related_stream.data_type in (
+                    ChatDataType.CLIENT_PLAYBACK,
+                    ChatDataType.AVATAR_AUDIO,
+                    ChatDataType.AVATAR_TEXT,
+                )
+                and context.client_session_delegate is not None):
+            context.client_session_delegate.clear_output_media()
+
+        if (
+            signal.related_stream is not None
+            and signal.related_stream.data_type in (
+                ChatDataType.CLIENT_PLAYBACK,
+                ChatDataType.AVATAR_AUDIO,
+            )
+        ):
 
             signal_payload = ChatSignalPayload(
                 type=signal.type,
@@ -594,8 +849,11 @@ class ClientHandlerRtc(ClientHandlerBase):
 
             if signal.type == ChatSignalType.STREAM_CANCEL:
                 current_stream = context.stream_manager.find_stream(signal.related_stream)
-                signal_payload.parent_stream_keys = [
-                    stream.stream_key_str for stream in current_stream.ancestor_streams]
+                if current_stream is not None:
+                    signal_payload.parent_stream_keys = [
+                        stream.stream_key_str for stream in current_stream.ancestor_streams]
+                else:
+                    signal_payload.parent_stream_keys = []
 
             message = ChatSignalMessage(
                 header=MessageHeader(name=MessageType.CHAT_SIGNAL, request_id=str(uuid4())),

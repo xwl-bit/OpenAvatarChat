@@ -56,3 +56,16 @@ tests/**/outputs/
 
 # tmux session logs
 tmux-client-*.log
+
+# Local runtime artifacts generated during voice/avatar testing
+*.log
+*.wav
+*.bak_*
+*.bak_direct_http_*
+submission_evidence_*.zip
+seetacloud_qwen_rsa
+
+# Generated submission reports / evidence kept local only
+OpenAvatarChat_*报告*.md
+submission_evidence/
+evidence/
