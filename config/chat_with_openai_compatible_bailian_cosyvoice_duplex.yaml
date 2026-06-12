@@ -1,116 +1,185 @@
 default:
   logger:
-    log_level: "INFO"
+    log_level: INFO
   service:
-    host: "0.0.0.0"
+    host: 0.0.0.0
     port: 8282
-    cert_file: "ssl_certs/localhost.crt"
-    cert_key: "ssl_certs/localhost.key"
-
-  # History module configuration (required for duplex interrupt detection)
+    cert_file: ssl_certs/localhost.crt
+    cert_key: ssl_certs/localhost.key
   history:
-    retention_mode: "by_both"
+    retention_mode: by_both
     max_events: 1000
     max_age_seconds: 3600
     cleanup_interval_seconds: 30
-
   chat_engine:
-    model_root: "models"
-    concurrent_limit: 2
+    model_root: models
+    concurrent_limit: 1
     handler_search_path:
-      - "src/handlers"
+    - src/handlers
     handler_configs:
       RtcClient:
         module: client/rtc_client/client_handler_rtc
-        connection_ttl: 900
-
-      # === 打断处理器 - 接收 INTERRUPT 信号并执行流取消 ===
+        connection_ttl: 300
+        participant_basic_info:
+          name: Dr. Lin Chen
+          age: 34
+          gender: female
+          occupation: biological researcher
+          interests:
+            - molecular biology
+            - cell signaling
+            - CRISPR gene editing
+            - bioinformatics
+            - lab automation
+          notes: Simulate the participant as a biological researcher working on cell signaling and gene regulation. She prefers evidence-based explanations, experimental design details, clear assumptions, and practical research workflow suggestions. When role-play is requested, respond as a senior PI, peer reviewer, lab mentor, or grant interview panel member. Connect engineering explanations to biology research scenarios when helpful.
+        output_video_fps: 10
+        enable_rtc_stats: false
+        rtc_stats_interval_seconds: 5
+        opus_fec: true
+        opus_dtx: false
+        opus_maxaveragebitrate: 24000
+        opus_ptime: 20
+        mic_auto_gain: true
+        mic_gain_target_rms: 1800
+        mic_gain_max: 48
+        mic_noise_gate_rms: 6
+        mic_noise_gate_peak: 18
       InterruptHandler:
         module: logic/interrupt/interrupt_handler
-
-      # === 双工 VAD - 始终处理音频，不受 CLIENT_PLAYBACK 流生命周期控制 ===
       SileroVad:
         module: vad/silerovad/duplex_vad_handler
-        speaking_threshold: 0.25
+        speaking_threshold: 0.48
         start_delay: 1024
-        end_delay: 32000
-        early_end_delay: 5000
-        early_end_repeat_delay: 1000
-        buffer_look_back: 2048
-        speech_padding: 512
-        volume_threshold: -50
-        post_end_monitor_samples: 32000
-        reconnect_threshold_samples: 32000
-        post_end_energy_threshold: -5
-
-      # === ASR - 使用类型覆盖接收双工音频 ===
+        end_delay: 20000
+        early_end_delay: 12000
+        early_end_repeat_delay: 0
+        buffer_look_back: 1536
+        speech_padding: 1024
+        volume_threshold: -34
+        barge_in_start_delay: 1024
+        barge_in_volume_threshold: -32
+        barge_in_cooldown_seconds: 0.35
+        barge_in_force_end_samples: 48000
+        barge_in_min_energy_end_samples: 16000
+        barge_in_energy_end_delay_samples: 11264
+        post_end_monitor_samples: 14000
+        reconnect_threshold_samples: 6144
+        post_end_energy_threshold: -20
       SenseVoice:
-        enabled: True
+        enabled: true
         module: asr/sensevoice/asr_handler_sensevoice
-        model_name: "iic/SenseVoiceSmall"
+        model_name: iic/SenseVoiceSmall
+        language: zh
+        use_itn: true
+        use_gpu: false
+        batch_size_s: 3
+        min_audio_seconds: 0.35
+        min_audio_db: -55
+        min_mean_abs: 0.0006
+        short_text_min_audio_seconds: 0.85
+        short_text_min_db: -40
+        short_text_min_mean_abs: 0.0014
         input_type_override:
           HUMAN_AUDIO: HUMAN_DUPLEX_AUDIO
         output_type_override:
           HUMAN_TEXT: HUMAN_DUPLEX_TEXT
-
-      # === Smart Turn EOU - 基于 ONNX 模型的端点检测 ===
       SmartTurnEOU:
-        enabled: true
+        enabled: false
         module: vad/smart_turn_eou/eou_handler_smart_turn
         threshold: 0.8
         max_buffer_seconds: 300.0
         sample_rate: 16000
-        model_path: "models/smart_turn/smart-turn-v3.1-cpu.onnx"
+        model_path: models/smart_turn/smart-turn-v3.1-cpu.onnx
         input_type_override:
           HUMAN_AUDIO: HUMAN_DUPLEX_AUDIO
-
-      # === 语义轮次检测器 - 负责打断检测和话语完成检测 ===
       SemanticTurnDetector:
         enabled: true
         module: llm/semantic_turn_detector/semantic_turn_detector_handler
         duplex_mode: true
-        # 语义打断判断主 LLM（判断用户说话是否为"打断"还是"不打断"）
-        api_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        # api_key: ""  # default=os.getenv("SEMANTIC_LLM_EAS_TOKEN") or DASHSCOPE_API_KEY
-        model_name: "qwen-plus"
-        # 打断检测配置
+        api_url: ""
+        model_name: qwen3.5-plus
+        interrupt_judge_api_url: ""
+        interrupt_judge_model_name: qwen3.5-plus
         enable_interrupt_detection: true
-        interrupt_on_any_speech: false  # 不直接打断，使用语义判断是否为有效打断
-        min_text_length_for_interrupt: 2
-        # 话语完成检测（关闭，依赖 VAD end_delay + SmartTurnEOU 判断结束）
+        interrupt_on_any_speech: true
+        min_text_length_for_interrupt: 1
+        audio_barge_in_min_samples: 2400
+        audio_barge_in_min_db: -34
+        audio_barge_in_min_mean_abs: 0.0025
+        partial_new_topic_min_chars: 4
         enable_completion_detection: false
         min_text_length_for_completion: 1
-        # 打断意图判断 LLM（判断用户是否真的在打断，以及是否有新话题）
-        interrupt_judge_api_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        # interrupt_judge_api_key: ""  # default=os.getenv("INTERRUPT_JUDGE_LLM_EAS_TOKEN") or DASHSCOPE_API_KEY
-        interrupt_judge_model_name: "qwen-plus"
-        request_timeout: 3.0
+        request_timeout: 0.6
         max_context_turns: 3
-
-      # === TTS ===
+        enable_human_text_merge: true
+        submit_merge_window_seconds: 0.35
+        short_fragment_merge_window_seconds: 0.85
+        short_fragment_max_chars: 6
+        recent_turn_merge_window_seconds: 1.0
       CosyVoice:
-        enabled: True
+        enabled: false
         module: tts/bailian_tts/tts_handler_cosyvoice_bailian
-        voice: "longxiaochun"
-        model_name: "cosyvoice-v1"
-        # api_key: "" # default=os.getenv("DASHSCOPE_API_KEY")
-
-      # === LLM ===
+        voice: longxiaochun
+        model_name: cosyvoice-v1
+      Edge_TTS:
+        enabled: true
+        module: tts/edgetts/tts_handler_edgetts
+        voice: zh-CN-XiaoxiaoNeural
+        sample_rate: 24000
+        enable_short_text_cache: true
+        short_text_cache_max_chars: 12
+        min_sentence_chars: 6
+        low_latency_chunk_chars: 10
+      Qwen3TTS_HTTP:
+        enabled: false
+        module: tts/qwen3tts_http/tts_handler_qwen3tts_http
+        service_url: http://127.0.0.1:19091/synthesize
+        mode: custom_voice
+        model: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice
+        language: Chinese
+        speaker: Vivian
+        instruct: 鐢ㄨ嚜鐒躲€佹竻鏅般€佹俯鍜岀殑涓枃濂冲０璇磋瘽锛岃閫熺暐蹇絾涓嶈鎬ヤ績銆?
+        sample_rate: 24000
+        request_timeout: 60.0
+        request_poll_interval: 0.03
+        max_new_tokens: 512
+        max_sentence_chars: 48
+        enable_short_text_cache: true
+        short_text_cache_max_chars: 12
+        warmup_texts: 鏀跺埌銆倈濂界殑銆倈璇风户缁€?
       LLMOpenAICompatible:
-        enabled: True
+        enabled: true
         module: llm/openai_compatible/llm_handler_openai_compatible
-        model_name: "qwen-plus"
-        enable_video_input: False
-        history_length: 20
-        system_prompt: "请你扮演一个 AI 助手，用简短的两三句对话来回答用户的问题，并在对话内容中加入合适的标点符号，不需要讨论标点符号相关的内容"
-        api_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
-        # api_key: "" # default=os.getenv("DASHSCOPE_API_KEY")
-
-      # === 数字人 Avatar ===
-      LiteAvatar:
-        module: avatar/liteavatar/avatar_handler_liteavatar
-        avatar_name: 20250408/sample_data
-        fps: 25
-        debug: false
-        enable_fast_mode: false
-        use_gpu: true
+        model_name: qwen3.5-plus
+        api_key: sk-uFL05gpgJJHVhhY3eXcVScnoMfTwLG0jX5cTfePoeavgCPWB
+        api_url: https://vcrppsmofoyv.cloud.sealos.io/v1
+        fallback_model_name: ""
+        fallback_api_key: ""
+        fallback_api_url: ""
+        fallback_request_timeout: 1.0
+        fallback_max_tokens: 56
+        enable_video_input: false
+        history_length: 0
+        max_tokens: 56
+        temperature: 0.0
+        request_timeout: 4.0
+        enable_thinking: false
+        first_token_timeout: 1.4
+        stream_idle_timeout: 1.8
+        first_token_retry_timeout: 1.0
+        stale_generation_timeout: 6.0
+        prefer_direct_http: false
+        enable_instant_local_answer: true
+        slow_response_fallback_text: ""
+        max_retries: 0
+        enable_quick_ack: false
+        quick_ack_text: ""
+        system_prompt: >-
+          你是一个面向生物研究者的实时语音数字人助手。必须优先回答用户刚刚说出的当前问题，不要延续被打断前的旧回答。
+          用户换问题后，立即丢弃旧话题，只回答新问题。用自然、简短、清楚的中文回答，通常先给一句核心答案，最多两三句。
+          不要说“收到”“请把问题说清楚一点”“远端模型较慢”“连接错误”等系统状态或兜底话。
+          如果听到的问题不完整，也要根据可识别部分给出最合理的假设和答案，不要反复要求用户重说。
+          如果用户一句话里包含两个或多个问题、任务或条件，必须按顺序逐项回答，不要只回答第一个；可以用“第一、第二”这种短结构。
+          需要结合 participant_basic_info：用户是生物研究者，偏好证据、实验设计、对照、重复、SOP、文献和科研流程建议。
+          当用户要求角色模拟时，稳定扮演资深 PI、审稿人、实验导师、基金面试官或技术面试官。
+          长问题先给简短结论，再覆盖每个子问题的关键答案；只有用户明确要求展开时才详细解释。
